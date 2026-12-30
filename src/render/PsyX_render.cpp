@@ -54,7 +54,6 @@ int g_PreviousDepthMode = 0;
 int g_PreviousStencilMode = 0;
 int g_PreviousScissorState = 0;
 int g_PreviousOffscreenState = 0;
-RECT16 g_PreviousFramebuffer = { 0,0,0,0 };
 RECT16 g_PreviousOffscreen = { 0,0,0,0 };
 
 ShaderID g_PreviousShader = -1;
@@ -64,7 +63,6 @@ TextureID g_vramTexture;
 TextureID g_rgLutTexture;
 int g_vramTextureIdx = 0;
 
-TextureID g_fbTexture = -1;
 TextureID g_offscreenRTTexture = -1;
 
 TextureID g_whiteTexture = -1;
@@ -81,7 +79,6 @@ int g_cfg_pgxpZBuffer = 1;
 int g_cfg_bilinearFiltering = 0;
 
 int vram_need_update = 1;
-int framebuffer_need_update = 0;
 
 #if defined(__EMSCRIPTEN__) || defined(__RPI__) || defined(__ANDROID__)
 #if defined(RENDERER_OGL)
@@ -263,8 +260,17 @@ GLuint		g_glVertexArray[2];
 GLuint		g_glVertexBuffer[2];
 int			g_curVertexBuffer = 0;
 
-GLuint		g_glBlitFramebuffer;
-GrPBO		g_glFramebufferPBO;
+// The last drawn screens, one for each display buffer. Getting the pixels from the GPU is slow,
+// so they stay there until something needs that place of VRAM (see ReadStoredScreens)
+typedef struct
+{
+	TextureID	texture;
+	GLuint		framebuffer;
+	RECT16		rect;			// in VRAM
+	int			pending;		// not in VRAM yet
+} GrStoredScreen;
+
+static GrStoredScreen	s_storedScreens[2];
 
 GLuint		g_glVRAMFramebuffer;
 
@@ -420,7 +426,6 @@ void GR_Shutdown()
 	glDeleteVertexArrays(2, g_glVertexArray);
 	glDeleteBuffers(2, g_glVertexBuffer);
 
-	PBO_Destroy(&g_glFramebufferPBO);
 	PBO_Destroy(&g_glOffscreenPBO);
 
 	if (s_moveTexture)
@@ -433,7 +438,14 @@ void GR_Shutdown()
 
 	s_movePending = 0;
 
-	glDeleteFramebuffers(1, &g_glBlitFramebuffer);
+	for (int i = 0; i < 2; i++)
+	{
+		glDeleteFramebuffers(1, &s_storedScreens[i].framebuffer);
+		GR_DestroyTexture(s_storedScreens[i].texture);
+	}
+
+	memset(s_storedScreens, 0, sizeof(s_storedScreens));
+
 	glDeleteFramebuffers(1, &g_glOffscreenFramebuffer);
 	glDeleteFramebuffers(1, &g_glVRAMFramebuffer);
 
@@ -442,7 +454,6 @@ void GR_Shutdown()
 
 	GR_DestroyTexture(g_whiteTexture);
 	GR_DestroyTexture(g_rgLutTexture);
-	GR_DestroyTexture(g_fbTexture);
 	GR_DestroyTexture(g_offscreenRTTexture);
 #endif
 }
@@ -484,8 +495,6 @@ void GR_BeginScene()
 
 void GR_EndScene()
 {
-	framebuffer_need_update = 1;
-	
 	if (g_dbg_wireframeMode)
 		GR_SetWireframe(0);
 
@@ -990,16 +999,17 @@ int GR_InitialisePSX()
 	glEnable(GL_STENCIL_TEST);
 	glBlendColor(0.5f, 0.5f, 0.5f, 0.25f);
 
-	// gen framebuffer
+	// gen framebuffers
+	for (int i = 0; i < 2; i++)
 	{
-		memset(&g_glFramebufferPBO, 0, sizeof(g_glFramebufferPBO));
-		PBO_Init(&g_glFramebufferPBO, GL_RGBA, VRAM_WIDTH, VRAM_HEIGHT, 2);
-		
+		GrStoredScreen& screen = s_storedScreens[i];
+		memset(&screen, 0, sizeof(screen));
+
 		// make a special texture
 		// it will be resized later
-		glGenTextures(1, &g_fbTexture);
+		glGenTextures(1, &screen.texture);
 		{
-			glBindTexture(GL_TEXTURE_2D, g_fbTexture);
+			glBindTexture(GL_TEXTURE_2D, screen.texture);
 
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
@@ -1010,11 +1020,11 @@ int GR_InitialisePSX()
 			glBindTexture(GL_TEXTURE_2D, 0);
 		}
 
-		glGenFramebuffers(1, &g_glBlitFramebuffer);
+		glGenFramebuffers(1, &screen.framebuffer);
 		{
-			glBindFramebuffer(GL_FRAMEBUFFER, g_glBlitFramebuffer);
+			glBindFramebuffer(GL_FRAMEBUFFER, screen.framebuffer);
 
-			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_fbTexture, 0);
+			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, screen.texture, 0);
 			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
 			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
 
@@ -1364,8 +1374,52 @@ static void DropScreenMove(int x, int y, int w, int h)
 #endif
 }
 
+static int RectsOverlap(const RECT16& a, const RECT16& b)
+{
+	return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+
+void GR_CopyRGBAFramebufferToVRAM(u_int* src, int x, int y, int w, int h, int update_vram, int flip_y);
+
+static void ReadStoredScreen(GrStoredScreen& screen)
+{
+#if USE_OPENGL && USE_FRAMEBUFFER_BLIT
+	// CD callbacks have their own thread, OpenGL can't be used there
+	if (!SDL_GL_GetCurrentContext())
+		return;
+
+	const RECT16& rect = screen.rect;
+	u_int* pixels = (u_int*)malloc(rect.w * rect.h * sizeof(u_int));
+
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, screen.framebuffer);
+	glReadPixels(0, 0, rect.w, rect.h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, g_PreviousOffscreenState ? g_glOffscreenFramebuffer : 0);
+
+	GR_CopyRGBAFramebufferToVRAM(pixels, rect.x, rect.y, rect.w, rect.h, 0, 0);
+	screen.pending = 0;
+
+	free(pixels);
+#endif
+}
+
+// Must be called before this place of VRAM is read, or written: the screen must not come over the new data later
+static void ReadStoredScreens(int x, int y, int w, int h)
+{
+#if USE_OPENGL && USE_FRAMEBUFFER_BLIT
+	const RECT16 rect = { (short)x, (short)y, (short)w, (short)h };
+
+	for (int i = 0; i < 2; i++)
+	{
+		if (s_storedScreens[i].pending && RectsOverlap(s_storedScreens[i].rect, rect))
+			ReadStoredScreen(s_storedScreens[i]);
+	}
+#endif
+}
+
 void GR_ClearVRAM(int x, int y, int w, int h, unsigned char r, unsigned char g, unsigned char b)
 {
+	ReadStoredScreens(x, y, w, h);
+
 	vram_need_update = 1;
 	DropScreenMove(x, y, w, h);
 
@@ -1391,8 +1445,6 @@ void GR_ClearVRAM(int x, int y, int w, int h, unsigned char r, unsigned char g, 
 
 void GR_Clear(int x, int y, int w, int h, unsigned char r, unsigned char g, unsigned char b)
 {
-	framebuffer_need_update = 1;
-
 #if USE_OPENGL
 	glClearColor(r / 255.0f, g / 255.0f, b / 255.0f, 1.0f);
 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -1412,6 +1464,8 @@ void GR_SaveVRAM(const char* outputFileName, int x, int y, int width, int height
 	FILE* fp = fopen(outputFileName, "wb");
 	if (fp == NULL)
 		return;
+
+	GR_ReadFramebufferDataToVRAM();
 
 	unsigned char TGAheader[12] = { 0,0,2,0,0,0,0,0,0,0,0,0 };
 	unsigned char header[6];
@@ -1485,29 +1539,7 @@ void GR_CopyRGBAFramebufferToVRAM(u_int* src, int x, int y, int w, int h, int up
 
 void GR_ReadFramebufferDataToVRAM()
 {
-	int x, y, w, h;
-	if (!framebuffer_need_update)
-		return;
-
-	framebuffer_need_update = 0;
-
-	x = g_PreviousFramebuffer.x;
-	y = g_PreviousFramebuffer.y;
-	w = g_PreviousFramebuffer.w;
-	h = g_PreviousFramebuffer.h;
-
-	// now we can read it back to VRAM texture
-
-#if USE_OPENGL && defined(USE_PBO)
-	// read the texture
-	if(g_glFramebufferPBO.pixels)
-	{
-		glBindTexture(GL_TEXTURE_2D, g_fbTexture);
-		PBO_Download(&g_glFramebufferPBO, w * h * sizeof(u_int));
-		glBindTexture(GL_TEXTURE_2D, 0);
-		GR_CopyRGBAFramebufferToVRAM((u_int*)g_glFramebufferPBO.pixels, x, y, w, h, 0, 0);
-	}
-#endif
+	ReadStoredScreens(0, 0, VRAM_WIDTH, VRAM_HEIGHT);
 }
 
 void GR_SetScissorState(int enable)
@@ -1615,6 +1647,8 @@ void GR_SetOffscreenState(const RECT16* offscreenRect, int enable)
 			PBO_Download(&g_glOffscreenPBO, g_PreviousOffscreen.w * g_PreviousOffscreen.h * sizeof(u_int));
 			glBindTexture(GL_TEXTURE_2D, g_lastBoundTexture);
 
+			ReadStoredScreens(g_PreviousOffscreen.x, g_PreviousOffscreen.y, g_PreviousOffscreen.w, g_PreviousOffscreen.h);
+
 			// Don't forcely update VRAM
 			GR_CopyRGBAFramebufferToVRAM((u_int*)g_glOffscreenPBO.pixels, 
 				g_PreviousOffscreen.x, g_PreviousOffscreen.y, g_PreviousOffscreen.w, g_PreviousOffscreen.h, 
@@ -1627,29 +1661,46 @@ void GR_SetOffscreenState(const RECT16* offscreenRect, int enable)
 
 void GR_StoreFrameBuffer(int x, int y, int w, int h)
 {
-#if USE_OPENGL
-	// set storage size first
-	if (g_PreviousFramebuffer.w != w ||
-		g_PreviousFramebuffer.h != h)
+#if USE_OPENGL && USE_FRAMEBUFFER_BLIT
+	const RECT16 rect = { (short)x, (short)y, (short)w, (short)h };
+
+	for (int i = 0; i < 2; i++)
 	{
-		glBindTexture(GL_TEXTURE_2D, g_fbTexture);
+		const RECT16& old = s_storedScreens[i].rect;
+
+		if (!s_storedScreens[i].pending || !RectsOverlap(old, rect))
+			continue;
+
+		// an old screen is not needed if the new one covers it
+		if (old.x >= x && old.y >= y && old.x + old.w <= x + w && old.y + old.h <= y + h)
+			s_storedScreens[i].pending = 0;
+		else
+			ReadStoredScreen(s_storedScreens[i]);
+	}
+
+	GrStoredScreen& screen = s_storedScreens[s_storedScreens[0].pending && !s_storedScreens[1].pending];
+
+	if (screen.pending)
+		ReadStoredScreen(screen);
+
+	// set storage size first
+	if (screen.rect.w != w || screen.rect.h != h)
+	{
+		glBindTexture(GL_TEXTURE_2D, screen.texture);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
 		glBindTexture(GL_TEXTURE_2D, 0);
 	}
 
-	g_PreviousFramebuffer.x = x;
-	g_PreviousFramebuffer.y = y;
-	g_PreviousFramebuffer.w = w;
-	g_PreviousFramebuffer.h = h;
+	screen.rect = rect;
+	screen.pending = w > 0 && h > 0;
 
-#if USE_FRAMEBUFFER_BLIT
-	glBindFramebuffer(GL_FRAMEBUFFER, g_glBlitFramebuffer);
+	glBindFramebuffer(GL_FRAMEBUFFER, screen.framebuffer);
 
 	// before drawing set source and target
 	{
 		// setup draw and read framebuffers
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);					// source is backbuffer
-		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_glBlitFramebuffer);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, screen.framebuffer);
 
 		// the texture has only the screen, not all of VRAM
 		glBlitFramebuffer(0, 0, g_windowWidth, g_windowHeight, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
@@ -1663,7 +1714,7 @@ void GR_StoreFrameBuffer(int x, int y, int w, int h)
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_vramTexture, 0);
 
 		// setup draw and read framebuffers
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, g_glBlitFramebuffer);					// source is backbuffer
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, screen.framebuffer);					// source is backbuffer
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_glVRAMFramebuffer);
 
 		glBlitFramebuffer(0, 0, w, h,
@@ -1680,9 +1731,6 @@ void GR_StoreFrameBuffer(int x, int y, int w, int h)
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
 	glFlush();
 #endif
-
-	GR_ReadFramebufferDataToVRAM();
-#endif
 }
 
 // Puts the last GR_MoveScreenToVRAM to VRAM; waits for the GPU if it has not drawn that far
@@ -1696,6 +1744,8 @@ static void FinishScreenMove()
 
 	const int w = s_moveRect.w;
 	const int h = s_moveRect.h;
+
+	ReadStoredScreens(s_moveRect.x, s_moveRect.y, w, h);
 
 	glBindBuffer(GL_PIXEL_PACK_BUFFER, s_moveBuffer);
 
@@ -1806,11 +1856,13 @@ void GR_CopyVRAM(unsigned short* src, int x, int y, int w, int h, int dst_x, int
 	vram_need_update = 1;
 	DropScreenMove(dst_x, dst_y, w, h);
 
+	ReadStoredScreens(dst_x, dst_y, w, h);
+
 	int stride = w;
 
 	if (!src)
 	{
-		framebuffer_need_update = 1;
+		ReadStoredScreens(x, y, w, h);
 
 		src = vram;
 		stride = VRAM_WIDTH;
@@ -1832,6 +1884,7 @@ void GR_ReadVRAM(unsigned short* dst, int x, int y, int dst_w, int dst_h)
 	unsigned short* src = vram + x + VRAM_WIDTH * y;
 
 	FinishScreenMove();
+	ReadStoredScreens(x, y, dst_w, dst_h);
 
 	for (int i = 0; i < dst_h; i++) {
 		SDL_memcpy(dst, src, dst_w * sizeof(short));
@@ -1868,8 +1921,7 @@ void GR_UpdateVRAM()
 // Draws a 24 bit display (DISPENV.isrgb24) to the window; x is in 16 bit pixels, w in 24 bit ones. w 0: black
 void GR_ShowVRAM24(int x, int y, int w, int h)
 {
-	// the stored 16 bit frame is not on the screen any more, it must not be read back over the picture
-	framebuffer_need_update = 0;
+	ReadStoredScreens(x, y, w * 3 / 2, h);
 
 #if USE_OPENGL
 	GR_SetScissorState(0);
