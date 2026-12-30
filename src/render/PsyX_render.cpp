@@ -532,6 +532,7 @@ PSXGPU_Shader g_gpu_shader_4;
 PSXGPU_Shader g_gpu_shader_8;
 PSXGPU_Shader g_gpu_shader_16;
 PSXGPU_Shader g_gpu_shader_32_rgba;
+PSXGPU_Shader g_gpu_shader_white;
 
 #if USE_OPENGL
 
@@ -613,20 +614,67 @@ GLint u_texelSizeLoc;
 
 #endif
 
+// The four texels of the bilinear filter
+#if defined(RENDERER_OGL)
+
+// The same as samplePSX, but with integers: this is what the GPU spends most of its time on.
+// texelWord: where the texel is in the page; texelColor: its 16 bit colour
+#	define GPU_TEXEL_4BIT_FUNC \
+		"	ivec2 texelWord(ivec2 p) { return ivec2(p.x >> 2, p.y); }\n"\
+		"	vec2 texelColor(vec2 word, int x, ivec2 clut) {\n"\
+		"		int two = int(((x & 2) == 0 ? word.x : word.y) * 255.0 + 0.5);\n"\
+		"		return fetchVRAM(clut + ivec2((two >> ((x & 1) << 2)) & 15, 0));\n"\
+		"	}\n"
+
+#	define GPU_TEXEL_8BIT_FUNC \
+		"	ivec2 texelWord(ivec2 p) { return ivec2(p.x >> 1, p.y); }\n"\
+		"	vec2 texelColor(vec2 word, int x, ivec2 clut) {\n"\
+		"		return fetchVRAM(clut + ivec2(int(((x & 1) == 0 ? word.x : word.y) * 255.0 + 0.5), 0));\n"\
+		"	}\n"
+
+#	define GPU_TEXEL_16BIT_FUNC \
+		"	ivec2 texelWord(ivec2 p) { return p; }\n"\
+		"	vec2 texelColor(vec2 word, int x, ivec2 clut) { return word; }\n"
+
+#	define GPU_BILINEAR_FUNC(bit) \
+		"	vec2 fetchVRAM(ivec2 p) { return texelFetch(s_texture, p & ivec2(1023, 511), 0).rg; }\n"\
+		GPU_TEXEL_## bit ##BIT_FUNC
+
+#	define GPU_BILINEAR_TEXELS \
+		"		ivec2 p = ivec2(pixel);\n"\
+		"		ivec2 page = ivec2(v_page_clut.xy);\n"\
+		"		ivec2 clut = ivec2(v_page_clut.zw * vec2(1024.0, 512.0));\n"\
+		"		ivec2 w1 = page + texelWord(p);\n"\
+		"		ivec2 w2 = page + texelWord(p + ivec2(1, 0));\n"\
+		"		vec2 C11 = texelColor(fetchVRAM(w1), p.x, clut);\n"\
+		"		vec2 C21 = texelColor(fetchVRAM(w2), p.x + 1, clut);\n"\
+		"		vec2 C12 = texelColor(fetchVRAM(w1 + ivec2(0, 1)), p.x, clut);\n"\
+		"		vec2 C22 = texelColor(fetchVRAM(w2 + ivec2(0, 1)), p.x + 1, clut);\n"
+
+#else
+
+#	define GPU_BILINEAR_FUNC(bit)
+
+#	define GPU_BILINEAR_TEXELS \
+		"		vec2 C11 = samplePSX(pixel);\n"\
+		"		vec2 C21 = samplePSX(pixel + vec2(1.0, 0.0));\n"\
+		"		vec2 C12 = samplePSX(pixel + vec2(0.0, 1.0));\n"\
+		"		vec2 C22 = samplePSX(pixel + vec2(1.0, 1.0));\n"
+
+#endif
+
 #define GPU_FRAGMENT_SAMPLE_SHADER(bit) \
 	GPU_FETCH_VRAM_FUNC\
 	GPU_ARRAY_FUNC\
 	GPU_SAMPLE_TEXTURE_## bit ##BIT_FUNC\
+	GPU_BILINEAR_FUNC(bit)\
 	"	uniform sampler2D s_rgLut;\n"\
 	"	const vec2 c_LUTTexel = vec2(1.0 / 256.0, 1.0 / 256.0);\n"\
 	"	vec4 lut(vec2 rg) { return texture2D(s_rgLut, rg - c_LUTTexel * 0.0001); }\n"\
 	"	vec4 bilinearTextureSample(vec2 P) {\n"\
 	"		vec2 frac = fract(P);\n"\
 	"		vec2 pixel = floor(P);\n"\
-	"		vec2 C11 = samplePSX(pixel);\n"\
-	"		vec2 C21 = samplePSX(pixel + vec2(1.0, 0.0));\n"\
-	"		vec2 C12 = samplePSX(pixel + vec2(0.0, 1.0));\n"\
-	"		vec2 C22 = samplePSX(pixel + vec2(1.0, 1.0));\n"\
+	GPU_BILINEAR_TEXELS\
 	"		float ax1 = mix(float(C11.r + C11.g > 0.0), float(C21.r + C21.g > 0.0), frac.x);\n"\
 	"		float ax2 = mix(float(C12.r + C12.g > 0.0), float(C22.r + C22.g > 0.0), frac.x);\n"\
 	"		float axm = mix(ax1, ax2, frac.y);\n"\
@@ -654,7 +702,11 @@ GLint u_texelSizeLoc;
 static const char* gpu_shader_common = R"(
 	varying vec4 v_texcoord;
 	varying vec4 v_color;
+	#if __VERSION__ == 140
+	flat varying vec4 v_page_clut;	// the same in all of the polygon
+	#else
 	varying vec4 v_page_clut;
+	#endif
 	varying float v_z;
 )";
 
@@ -668,6 +720,12 @@ const char* gpu_shader_32_rgba =
 	"		vec2 tc = v_texcoord.xy * texelSize + texelSize * 0.5;\n"\
 	"		vec4 color = texture2D(s_texture, tc);\n"\
 	"		fragColor = dither(color * v_color);\n"\
+	"	}\n";
+
+// Polygons without a texture: what the shaders above give for the white texture
+const char* gpu_shader_white =
+	"	void main() {\n"\
+	"		fragColor = dither(vec4(vec3(248.0 / 255.0), 127.0 / 255.0) * v_color);\n"\
 	"	}\n";
 
 #if USE_PGXP
@@ -968,6 +1026,7 @@ void GR_InitialisePSXShaders()
 	GR_CompilePSXShader(&g_gpu_shader_8, gpu_shader_8);
 	GR_CompilePSXShader(&g_gpu_shader_16, gpu_shader_16);
 	GR_CompilePSXShader(&g_gpu_shader_32_rgba, gpu_shader_32_rgba);
+	GR_CompilePSXShader(&g_gpu_shader_white, gpu_shader_white);
 }
 
 void GR_InitRG8LUT()
@@ -1312,6 +1371,17 @@ void GR_SetTexture(TextureID texture, TexFormat texFormat)
 
 	if (g_dbg_texturelessMode) {
 		texture = g_whiteTexture;
+	}
+
+	if (texture == g_whiteTexture && texFormat != TF_32_BIT_RGBA)
+	{
+		GR_SetShader(g_gpu_shader_white.shader);
+		bilinearFilterLoc = -1;
+		u_projectionLoc = g_gpu_shader_white.projectionLoc;
+		u_projection3DLoc = g_gpu_shader_white.projection3DLoc;
+		texLoc = -1;
+		lutLoc = -1;
+		u_texelSizeLoc = -1;
 	}
 
 #if USE_OPENGL
