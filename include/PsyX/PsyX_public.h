@@ -60,6 +60,9 @@ extern int							g_cfg_pgxpZBuffer;
 extern int							g_cfg_bilinearFiltering;
 extern int							g_cfg_pgxpTextureCorrection;
 
+/* System configuration */
+extern int							g_cfg_lowCpuWait;		/* 1 = sleep while waiting for vblank instead of busy looping */
+
 /* Debug inputs */
 extern GameDebugKeysHandlerFunc		g_dbg_gameDebugKeys;
 extern GameDebugMouseHandlerFunc	g_dbg_gameDebugMouse;
@@ -99,6 +102,9 @@ extern void PsyX_GetPSXWidescreenMappedViewport(struct _RECT16* rect);
 
 /* Waits for timer */
 extern void PsyX_WaitForTimestep(int count);
+
+/* Call it in loops polling VSync(-1): sleeps for about 1 ms if g_cfg_lowCpuWait is set, otherwise does nothing */
+extern void PsyX_IdleWait(void);
 
 /* Changes swap interval state */
 extern void PsyX_EnableSwapInterval(int enable);

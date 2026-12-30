@@ -47,6 +47,7 @@ int g_skipSwapInterval = 0;
 timerCtx_t g_vblTimer;
 
 int							g_cfg_swapInterval = 0;
+int							g_cfg_lowCpuWait = 0;
 PsyXKeyboardMapping			g_cfg_keyboardMapping;
 PsyXControllerMapping		g_cfg_controllerMapping;
 GameOnTextInputHandler		g_cfg_gameOnTextInput = NULL;
@@ -198,6 +199,11 @@ int intrThreadMain(void* data)
 				// instead of a burst of vblanks
 				if (now - nextVbl > timestep * 4)
 					nextVbl = now + timestep;
+			}
+			else if (g_cfg_lowCpuWait)
+			{
+				// oversleeping does not add up, vblanks are counted against the schedule
+				SDL_Delay(1);
 			}
 
 		}
@@ -1013,6 +1019,15 @@ void PsyX_EnableSwapInterval(int enable)
 	g_enableSwapInterval = enable;
 }
 
+void PsyX_IdleWait(void)
+{
+#ifndef __EMSCRIPTEN__
+	// don't slow down the fast forward
+	if (g_cfg_lowCpuWait && !g_skipSwapInterval)
+		SDL_Delay(1);
+#endif
+}
+
 void PsyX_WaitForTimestep(int count)
 {
 #if 0 // defined(RENDERER_OGL) || defined(RENDERER_OGLES)
@@ -1031,6 +1046,8 @@ void PsyX_WaitForTimestep(int count)
 			emscripten_sleep(0);
 #endif
 			vbl = PsyX_Sys_GetVBlankCount();
+			if (vbl - swapLastVbl < count)
+				PsyX_IdleWait();
 		}
 		while (vbl - swapLastVbl < count);
 

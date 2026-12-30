@@ -196,9 +196,13 @@ void PBO_Destroy(GrPBO* pbo)
 	pbo->nbytes = 0;
 }
 
-void PBO_Download(GrPBO* pbo)
+// numBytes: how much of the image the caller is going to use. Reading mapped buffer is slow, so the rest is not copied
+void PBO_Download(GrPBO* pbo, int numBytes)
 {
 	unsigned char* ptr;
+
+	if (numBytes > pbo->nbytes)
+		numBytes = pbo->nbytes;
 	
 #if USE_PBO
 	if (pbo->num_downloads < pbo->num_pbos)
@@ -224,7 +228,7 @@ void PBO_Download(GrPBO* pbo)
 		ptr = (unsigned char*)glMapBuffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY);
 		if (NULL != ptr)
 		{
-			memcpy(pbo->pixels, ptr, pbo->nbytes);
+			memcpy(pbo->pixels, ptr, numBytes);
 			glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
 		}
 		else
@@ -1499,7 +1503,7 @@ void GR_ReadFramebufferDataToVRAM()
 	if(g_glFramebufferPBO.pixels)
 	{
 		glBindTexture(GL_TEXTURE_2D, g_fbTexture);
-		PBO_Download(&g_glFramebufferPBO);
+		PBO_Download(&g_glFramebufferPBO, w * h * sizeof(u_int));
 		glBindTexture(GL_TEXTURE_2D, 0);
 		GR_CopyRGBAFramebufferToVRAM((u_int*)g_glFramebufferPBO.pixels, x, y, w, h, 0, 0);
 	}
@@ -1608,7 +1612,7 @@ void GR_SetOffscreenState(const RECT16* offscreenRect, int enable)
 			// reat the texture
 			glBindTexture(GL_TEXTURE_2D, g_offscreenRTTexture);
 			//glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
-			PBO_Download(&g_glOffscreenPBO);
+			PBO_Download(&g_glOffscreenPBO, g_PreviousOffscreen.w * g_PreviousOffscreen.h * sizeof(u_int));
 			glBindTexture(GL_TEXTURE_2D, g_lastBoundTexture);
 
 			// Don't forcely update VRAM
