@@ -506,6 +506,60 @@ void GR_EndScene()
 //----------------------------------------------------------------------------------------
 
 unsigned short vram[VRAM_WIDTH * VRAM_HEIGHT];
+
+// What each of the VRAM textures does not have yet
+typedef struct
+{
+	int x0, y0, x1, y1;			// empty if x1 is 0
+} GrDirtyRect;
+
+static GrDirtyRect	s_vramDirty[2] = {
+	{ 0, 0, VRAM_WIDTH, VRAM_HEIGHT },
+	{ 0, 0, VRAM_WIDTH, VRAM_HEIGHT }
+};
+static SDL_SpinLock	s_vramDirtyLock = 0;
+
+// Must be called after the data is in VRAM, not before: CD callbacks write it from their own thread,
+// and an upload in between would take the old data and forget about this place
+static void MarkVRAMDirty(int x, int y, int w, int h)
+{
+	if (w <= 0 || h <= 0)
+		return;
+
+	int x1 = x + w;
+	int y1 = y + h;
+
+	// lines which don't fit continue on the next ones
+	if (x < 0 || y < 0 || x1 > VRAM_WIDTH || y1 > VRAM_HEIGHT)
+	{
+		x = y = 0;
+		x1 = VRAM_WIDTH;
+		y1 = VRAM_HEIGHT;
+	}
+
+	SDL_AtomicLock(&s_vramDirtyLock);
+
+	for (int i = 0; i < 2; i++)
+	{
+		GrDirtyRect& dirty = s_vramDirty[i];
+
+		if (dirty.x1 == 0)
+		{
+			dirty.x0 = x;
+			dirty.y0 = y;
+			dirty.x1 = x1;
+			dirty.y1 = y1;
+			continue;
+		}
+
+		if (x < dirty.x0) dirty.x0 = x;
+		if (y < dirty.y0) dirty.y0 = y;
+		if (x1 > dirty.x1) dirty.x1 = x1;
+		if (y1 > dirty.y1) dirty.y1 = y1;
+	}
+
+	SDL_AtomicUnlock(&s_vramDirtyLock);
+}
 static u_char rgLUT[LUT_WIDTH * LUT_HEIGHT * sizeof(u_int)];
 
 void GR_ResetDevice()
@@ -1490,7 +1544,6 @@ void GR_ClearVRAM(int x, int y, int w, int h, unsigned char r, unsigned char g, 
 {
 	ReadStoredScreens(x, y, w, h);
 
-	vram_need_update = 1;
 	DropScreenMove(x, y, w, h);
 
 	u_short* dst = vram + x + y * VRAM_WIDTH;
@@ -1511,6 +1564,9 @@ void GR_ClearVRAM(int x, int y, int w, int h, unsigned char r, unsigned char g, 
 
 		dst += VRAM_WIDTH;
 	}
+
+	MarkVRAMDirty(x, y, w, h);
+	vram_need_update = 1;
 }
 
 void GR_Clear(int x, int y, int w, int h, unsigned char r, unsigned char g, unsigned char b)
@@ -1602,6 +1658,8 @@ void GR_CopyRGBAFramebufferToVRAM(u_int* src, int x, int y, int w, int h, int up
 	}
 
 	free(fb);
+
+	MarkVRAMDirty(x, y, w, h);
 
 	if (update_vram)
 		vram_need_update = 1;
@@ -1832,6 +1890,7 @@ static void FinishScreenMove()
 		}
 
 		glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+		MarkVRAMDirty(s_moveRect.x, s_moveRect.y, w, h);
 		vram_need_update = 1;
 	}
 	else
@@ -1923,7 +1982,6 @@ void GR_MoveScreenToVRAM(const RECT16* rect, const RECT16* screen, int dst_x, in
 
 void GR_CopyVRAM(unsigned short* src, int x, int y, int w, int h, int dst_x, int dst_y)
 {
-	vram_need_update = 1;
 	DropScreenMove(dst_x, dst_y, w, h);
 
 	ReadStoredScreens(dst_x, dst_y, w, h);
@@ -1947,6 +2005,9 @@ void GR_CopyVRAM(unsigned short* src, int x, int y, int w, int h, int dst_x, int
 		dst += VRAM_WIDTH;
 		src += stride;
 	}
+
+	MarkVRAMDirty(dst_x, dst_y, w, h);
+	vram_need_update = 1;
 }
 
 void GR_ReadVRAM(unsigned short* dst, int x, int y, int dst_w, int dst_h)
@@ -1973,16 +2034,39 @@ void GR_UpdateVRAM()
 	vram_need_update = 0;
 
 #if USE_OPENGL
+	SDL_AtomicLock(&s_vramDirtyLock);
+	const GrDirtyRect dirty = s_vramDirty[g_vramTextureIdx];
+	s_vramDirty[g_vramTextureIdx].x1 = 0;
+	SDL_AtomicUnlock(&s_vramDirtyLock);
+
 	g_vramTexture = g_vramTexturesDouble[g_vramTextureIdx];
 	g_vramTextureIdx++;
 	g_vramTextureIdx &= 1;
 
 	glBindTexture(GL_TEXTURE_2D, g_vramTexture);
 
+	if (dirty.x1 == 0)
+		return;
+
+	const int w = dirty.x1 - dirty.x0;
+	const int h = dirty.y1 - dirty.y0;
+
 #if defined(RENDERER_OGL)
-	glTexImage2D(GL_TEXTURE_2D, 0, VRAM_INTERNAL_FORMAT, VRAM_WIDTH, VRAM_HEIGHT, 0, VRAM_FORMAT, GL_UNSIGNED_BYTE, vram);
+	if (w == VRAM_WIDTH && h == VRAM_HEIGHT)
+	{
+		// new storage, so there is no wait for the GPU if it still uses the old one
+		glTexImage2D(GL_TEXTURE_2D, 0, VRAM_INTERNAL_FORMAT, VRAM_WIDTH, VRAM_HEIGHT, 0, VRAM_FORMAT, GL_UNSIGNED_BYTE, vram);
+		return;
+	}
+#endif
+
+#if defined(RENDERER_OGL) || (OGLES_VERSION == 3)
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, VRAM_WIDTH);
+	glTexSubImage2D(GL_TEXTURE_2D, 0, dirty.x0, dirty.y0, w, h, VRAM_FORMAT, GL_UNSIGNED_BYTE, vram + dirty.y0 * VRAM_WIDTH + dirty.x0);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 #else
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, VRAM_WIDTH, VRAM_HEIGHT, VRAM_FORMAT, GL_UNSIGNED_BYTE, vram);
+	// no row length there, so only full lines
+	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, dirty.y0, VRAM_WIDTH, h, VRAM_FORMAT, GL_UNSIGNED_BYTE, vram + dirty.y0 * VRAM_WIDTH);
 #endif
 
 #endif
